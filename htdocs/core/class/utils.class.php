@@ -939,6 +939,91 @@ class Utils
 	}
 
 	/**
+	 * Return if PHP is able to start an OS command.
+	 *
+	 * A command may be unavailable for 3 reasons, and only the last one is invisible to the usual tests:
+	 * - the function used to start a command ('exec' or 'popen') was not compiled into this PHP build;
+	 * - it is listed into the php.ini parameter 'disable_functions';
+	 * - the PHP process is not allowed to execute a command at all: the kernel security profile
+	 *   (AppArmor, SELinux, ...) denies it, or the system has no resource left to fork. The function
+	 *   still exists and 'disable_functions' is still empty, the call only fails at run time with a PHP
+	 *   warning and an empty output. So function_exists() and ini_get('disable_functions') are not
+	 *   enough: the only reliable test is to start a harmless command and check both its exit status
+	 *   and the text it printed.
+	 *
+	 * @return	bool		True if PHP can start an OS command, false otherwise
+	 */
+	public static function isCliExecutionAvailable()
+	{
+		// The answer cannot change during a request, so probe only once.
+		static $available = null;
+		if ($available !== null) {
+			return $available;
+		}
+		$available = false;
+		$error = '';
+
+		// Use the same function as executeCLI().
+		$execmethod = getDolGlobalString('MAIN_EXEC_USE_POPEN');
+		if (empty($execmethod)) {
+			$execmethod = 1;
+		}
+		$function = ($execmethod == 2 ? 'popen' : 'exec');
+
+		$disabledfunctions = array_map('trim', explode(',', (string) ini_get('disable_functions')));
+		if (in_array($function, $disabledfunctions)) {
+			dol_syslog("Utils::isCliExecutionAvailable the PHP function ".$function." is listed into the parameter disable_functions", LOG_WARNING);
+			return $available;
+		}
+		if (!function_exists($function)) {
+			dol_syslog("Utils::isCliExecutionAvailable the PHP function ".$function." does not exist (not compiled into this PHP build)", LOG_WARNING);
+			return $available;
+		}
+
+		// The function exists and is not disabled, but the call may still be refused. The reason is a
+		// PHP warning that the '@' operator would discard, so capture it, and require both a success
+		// status and the exact marker in the output so a command that runs but prints nothing is not
+		// taken for a working one.
+		$marker = 'DOLIBARR_CLI_EXECUTION_AVAILABLE';
+		set_error_handler(function ($errno, $errstr) use (&$error) {
+			$error = $errstr;
+			return true;
+		});
+		try {
+			if ($function == 'popen') {
+				$handle = popen('echo '.$marker, 'r');
+				if (is_resource($handle)) {
+					$output = stream_get_contents($handle);
+					$status = pclose($handle);
+					if ($status === 0 && trim((string) $output) === $marker) {
+						$available = true;
+					} elseif (empty($error)) {
+						$error = 'the probe command returned status '.$status.' and output "'.trim((string) $output).'"';
+					}
+				}
+			} else {
+				$output = array();
+				$status = -1;
+				exec('echo '.$marker, $output, $status);
+				if ($status === 0 && in_array($marker, array_map('trim', $output), true)) {
+					$available = true;
+				} elseif (empty($error)) {
+					$error = 'the probe command returned status '.$status.' and output "'.implode("\n", $output).'"';
+				}
+			}
+		} catch (Throwable $e) {
+			$error = $e->getMessage();
+		}
+		restore_error_handler();
+
+		if (!$available) {
+			dol_syslog("Utils::isCliExecutionAvailable PHP cannot start an OS command with ".$function."()".($error ? ': '.$error : ''), LOG_WARNING);
+		}
+
+		return $available;
+	}
+
+	/**
 	 * Generate documentation of a Module
 	 *
 	 * @param 	string	$module		Module name
