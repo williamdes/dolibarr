@@ -985,9 +985,9 @@ class Utils
 		// status and the exact marker in the output so a command that runs but prints nothing is not
 		// taken for a working one.
 		$marker = 'DOLIBARR_CLI_EXECUTION_AVAILABLE';
-		set_error_handler(function ($errno, $errstr) use (&$error) {
+		set_error_handler(function (int $errno, string $errstr) use (&$error): bool {
 			$error = $errstr;
-			return true;
+			return true;	// handled: this warning is the expected outcome when execution is refused
 		});
 		try {
 			if ($function == 'popen') {
