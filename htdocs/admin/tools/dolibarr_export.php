@@ -124,7 +124,7 @@ require_once DOL_DOCUMENT_ROOT.'/core/class/utils.class.php';
 // The dump methods that use mysqldump or pg_dump, and the tar.gz, tar.bz2 and tar.zst archive formats,
 // are built by starting an OS command. When PHP is not allowed to start a command, they would produce
 // nothing without any error, so they must be shown unavailable and the pure PHP alternatives preselected.
-$cliunavailable = !Utils::isCliExecutionAvailable();
+$cliunavailable = !Utils::isCliExecutionConfigured();
 $clireason = $cliunavailable ? $langs->trans("CliExecutionNotAvailable") : '';
 
 $help_url = 'EN:Backups|FR:Sauvegardes|ES:Copias_de_seguridad';

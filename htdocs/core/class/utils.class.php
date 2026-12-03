@@ -566,17 +566,17 @@ class Utils
 
 
 				if ($execmethod == 1) {
-					$output_arr = array();
-					$retval = null;
+					$started = self::runCliCommand($fullcommandclear, 1);
+					$output_arr = $started['output'];
+					$retval = $started['result'];
 
-					exec($fullcommandclear, $output_arr, $retval);  // @phan-suppress-current-line PhanPluginConstantVariableNull
-					// TODO Replace this exec with Utils->executeCLI() function.
-					// We must check that the case for $lowmemorydump works too...
-					//$utils = new Utils($db);
-					//$outputfile = $conf->admin->dir_temp.'/dump.tmp';
-					//$utils->executeCLI($fullcommandclear, $outputfile, 0);
-
-					if ($retval != 0) {
+					if ($started['error'] !== '') {
+						// The command was never started: say why, "Error -1" explains nothing.
+						$langs->load("errors");
+						dol_syslog("Datadump command could not be started: ".$started['error'], LOG_ERR);
+						$errormsg = $started['error'];
+						$ok = 0;
+					} elseif ($retval != 0) {
 						$langs->load("errors");
 						dol_syslog("Datadump retval after exec=".$retval, LOG_ERR);
 						$errormsg = 'Error '.$retval;
@@ -901,13 +901,17 @@ class Utils
 		$output_arr = array();
 
 		if ($execmethod == 1) {
-			$retval = null;
-			exec($command, $output_arr, $retval);  // @phan-suppress-current-line PhanPluginConstantVariableNull
-			$result = $retval;
-			if ($retval != 0) {
+			$started = self::runCliCommand($command, 1);
+			$output_arr = $started['output'];
+			$result = $started['result'];
+			if ($started['error'] !== '') {
 				$langs->load("errors");
-				dol_syslog("Utils::executeCLI retval after exec=".$retval, LOG_ERR);
-				$error = 'Error '.$retval;
+				dol_syslog("Utils::executeCLI command could not be started: ".$started['error'], LOG_ERR);
+				$error = $started['error'];
+			} elseif ($result != 0) {
+				$langs->load("errors");
+				dol_syslog("Utils::executeCLI retval after exec=".$result, LOG_ERR);
+				$error = 'Error '.$result;
 			}
 		}
 		if ($execmethod == 2) {	// With this method, there is no way to get the return code, only output
@@ -939,31 +943,20 @@ class Utils
 	}
 
 	/**
-	 * Return if PHP is able to start an OS command.
+	 * Return if the PHP configuration allows a command to be started.
 	 *
-	 * A command may be unavailable for 3 reasons, and only the last one is invisible to the usual tests:
-	 * - the function used to start a command ('exec' or 'popen') was not compiled into this PHP build;
-	 * - it is listed into the php.ini parameter 'disable_functions';
-	 * - the PHP process is not allowed to execute a command at all: the kernel security profile
-	 *   (AppArmor, SELinux, ...) denies it, or the system has no resource left to fork. The function
-	 *   still exists and 'disable_functions' is still empty, the call only fails at run time with a PHP
-	 *   warning and an empty output. So function_exists() and ini_get('disable_functions') are not
-	 *   enough: the only reliable test is to start a harmless command and check both its exit status
-	 *   and the text it printed.
+	 * This answers what php.ini can answer: whether the function used to start a command ('exec' or
+	 * 'popen') was compiled into this build and whether it is listed into 'disable_functions'.
 	 *
-	 * @return	bool		True if PHP can start an OS command, false otherwise
+	 * It does NOT prove that a command will run. A kernel security profile (AppArmor, SELinux, ...) can
+	 * refuse the execution while the function still exists and 'disable_functions' is still empty, and
+	 * that is only visible when the command is really started. Rather than starting a probe command from
+	 * every page that asks, the failure is reported where it happens: see getCommandStartupError().
+	 *
+	 * @return	bool		True if the configuration allows an OS command, false if it cannot
 	 */
-	public static function isCliExecutionAvailable()
+	public static function isCliExecutionConfigured()
 	{
-		// The answer cannot change during a request, so probe only once.
-		static $available = null;
-		if ($available !== null) {
-			return $available;
-		}
-		$available = false;
-		$error = '';
-
-		// Use the same function as executeCLI().
 		$execmethod = getDolGlobalString('MAIN_EXEC_USE_POPEN');
 		if (empty($execmethod)) {
 			$execmethod = 1;
@@ -972,56 +965,90 @@ class Utils
 
 		$disabledfunctions = array_map('trim', explode(',', (string) ini_get('disable_functions')));
 		if (in_array($function, $disabledfunctions)) {
-			dol_syslog("Utils::isCliExecutionAvailable the PHP function ".$function." is listed into the parameter disable_functions", LOG_WARNING);
-			return $available;
+			dol_syslog("Utils::isCliExecutionConfigured the PHP function ".$function." is listed into the parameter disable_functions", LOG_WARNING);
+			return false;
 		}
 		if (!function_exists($function)) {
-			dol_syslog("Utils::isCliExecutionAvailable the PHP function ".$function." does not exist (not compiled into this PHP build)", LOG_WARNING);
-			return $available;
+			dol_syslog("Utils::isCliExecutionConfigured the PHP function ".$function." does not exist (not compiled into this PHP build)", LOG_WARNING);
+			return false;
 		}
 
-		// The function exists and is not disabled, but the call may still be refused. The reason is a
-		// PHP warning that the '@' operator would discard, so capture it, and require both a success
-		// status and the exact marker in the output so a command that runs but prints nothing is not
-		// taken for a working one.
-		$marker = 'DOLIBARR_CLI_EXECUTION_AVAILABLE';
-		set_error_handler(function (int $errno, string $errstr) use (&$error): bool {
-			$error = $errstr;
+		return true;
+	}
+
+	/**
+	 * Return the message to show when a command could not be started.
+	 *
+	 * A command that never runs leaves no output and no return code, so the caller only sees "Error -1"
+	 * or an empty result, which tells the user nothing. The reason is one of: the function is missing or
+	 * disabled in php.ini, or the kernel refuses the execution (a security profile, or no resource left to
+	 * fork). Name them, so the administrator knows what to look at.
+	 *
+	 * @param	string	$function	Function used to start the command ('exec' or 'popen')
+	 * @param	string	$warning	The warning the call raised, when there was one
+	 * @return	string				A message to display
+	 */
+	public static function getCommandStartupError($function, $warning = '')
+	{
+		$message = "The command could not be started: ";
+		$message .= "the PHP function ".$function."() may be disabled (parameter disable_functions, or not compiled into this PHP build), ";
+		$message .= "or the execution may be refused by the system (security policy such as AppArmor or SELinux, or no resource left to start a process).";
+		if (!empty($warning)) {
+			$message .= " The system reported: ".$warning;
+		}
+
+		return $message;
+	}
+
+	/**
+	 * Run a command and return its output, its status and the reason when it could not be started.
+	 *
+	 * The warning is captured instead of being hidden by the '@' operator: on a host that refuses the
+	 * execution it is the only evidence ("Unable to fork", for example), and it belongs in the message
+	 * shown to the administrator.
+	 *
+	 * @param	string	$command	Command to run (already escaped by the caller)
+	 * @param	int		$execmethod	1 for exec(), 2 for popen()
+	 * @return	array{result: int|null, output: string[], error: string}	Status, output lines, reason
+	 */
+	public static function runCliCommand($command, $execmethod = 1)
+	{
+		$result = null;
+		$output = array();
+		$warning = '';
+
+		set_error_handler(function (int $errno, string $errstr) use (&$warning): bool {
+			$warning = $errstr;
 			return true;	// handled: this warning is the expected outcome when execution is refused
 		});
 		try {
-			if ($function == 'popen') {
-				$handle = popen('echo '.$marker, 'r');
+			if ($execmethod == 2) {
+				$handle = popen($command, 'r');
 				if (is_resource($handle)) {
-					$output = stream_get_contents($handle);
-					$status = pclose($handle);
-					if ($status === 0 && trim((string) $output) === $marker) {
-						$available = true;
-					} elseif (empty($error)) {
-						$error = 'the probe command returned status '.$status.' and output "'.trim((string) $output).'"';
-					}
+					$output = array((string) stream_get_contents($handle));
+					$result = pclose($handle);
 				}
 			} else {
-				$output = array();
-				$status = -1;
-				exec('echo '.$marker, $output, $status);
-				if ($status === 0 && in_array($marker, array_map('trim', $output), true)) {
-					$available = true;
-				} elseif (empty($error)) {
-					$error = 'the probe command returned status '.$status.' and output "'.implode("\n", $output).'"';
-				}
+				$status = null;
+				exec($command, $output, $status);
+				$result = $status;
 			}
 		} catch (Throwable $e) {
-			$error = $e->getMessage();
-		}
-		restore_error_handler();
-
-		if (!$available) {
-			dol_syslog("Utils::isCliExecutionAvailable PHP cannot start an OS command with ".$function."()".($error ? ': '.$error : ''), LOG_WARNING);
+			$warning = $e->getMessage();
+		} finally {
+			restore_error_handler();
 		}
 
-		return $available;
+		$error = '';
+		if ($result === null || $result === -1 || ($result != 0 && empty($output))) {
+			// No status and no output: the command was never started. Anything else is a command that ran
+			// and failed, which the caller reports with its own message.
+			$error = self::getCommandStartupError(($execmethod == 2 ? 'popen' : 'exec'), $warning);
+		}
+
+		return array('result' => $result, 'output' => $output, 'error' => $error);
 	}
+
 
 	/**
 	 * Generate documentation of a Module
